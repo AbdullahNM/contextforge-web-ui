@@ -12,9 +12,7 @@
  * stale/coarser-permission edge (client says yes, server says 403 — e.g. a
  * team-switch race), which is why it still checks `isPermissionDenied`.
  *
- * Search filters the fetched window client-side, so the feed is requested at the
- * server's max (`limit: 100`) rather than the hook's default of 10 — otherwise
- * search would only ever see the ten newest rows.
+ * Search and severity filters apply to loaded activity.
  *
  * The result count is announced from an always-mounted `role="status"` region,
  * as in `CatalogResults` and `PluginResults`.
@@ -23,6 +21,7 @@
 import { useMemo, useState } from "react";
 import { useIntl } from "react-intl";
 
+import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 import { useRecentActivity } from "@/hooks/useRecentActivity";
@@ -34,7 +33,6 @@ import { ActivityRow } from "./ActivityRow";
 import { EmptyStatePlaceholder } from "./EmptyStatePlaceholder";
 import { PermissionDenied } from "./PermissionDenied";
 
-/** Server clamps to 100; search needs the widest window it will give us. */
 const ACTIVITY_FEED_LIMIT = 100;
 
 function matchesFilter(item: ActivityItem, filter: ActivityFilter): boolean {
@@ -47,9 +45,10 @@ function matchesSearch(item: ActivityItem, needle: string): boolean {
   return haystack.some((field) => field?.toLowerCase().includes(needle));
 }
 
-export function ActivityView() {
+export function ActivityView({ contextKey }: { contextKey?: string }) {
   const intl = useIntl();
-  const { items, isLoading, error } = useRecentActivity({ limit: ACTIVITY_FEED_LIMIT });
+  const { items, isLoading, error, hasMore, isLoadingMore, loadMoreError, loadMore, refresh } =
+    useRecentActivity({ limit: ACTIVITY_FEED_LIMIT, contextKey });
   const [filter, setFilter] = useState<ActivityFilter>("all");
   const [search, setSearch] = useState("");
 
@@ -81,11 +80,20 @@ export function ActivityView() {
     return <PermissionDenied />;
   }
 
+  const refreshButton = (
+    <Button type="button" variant="outline" size="sm" onClick={() => void refresh()}>
+      {intl.formatMessage({ id: "dashboard.home.activity.refresh" })}
+    </Button>
+  );
+
   if (items.length === 0) {
     return (
-      <EmptyStatePlaceholder
-        messageId={error ? "dashboard.home.activity.error" : "dashboard.home.activity.empty"}
-      />
+      <div className="space-y-2">
+        {refreshButton}
+        <EmptyStatePlaceholder
+          messageId={error ? "dashboard.home.activity.error" : "dashboard.home.activity.empty"}
+        />
+      </div>
     );
   }
 
@@ -105,6 +113,12 @@ export function ActivityView() {
           search={search}
           onSearchChange={setSearch}
         />
+        <div className="mt-2 flex items-center justify-between gap-2">
+          <p className="text-xs text-muted-foreground">
+            {intl.formatMessage({ id: "dashboard.home.activity.loadedCounts" })}
+          </p>
+          {refreshButton}
+        </div>
       </div>
       {visible.length === 0 ? (
         <div className="border-t border-border px-4 py-8 text-sm text-muted-foreground">
@@ -119,6 +133,28 @@ export function ActivityView() {
             <ActivityRow key={item.id} item={item} />
           ))}
         </ul>
+      )}
+      {hasMore && (
+        <div className="flex flex-col items-center gap-2 border-t border-border px-4 py-3">
+          {loadMoreError && (
+            <p role="alert" className="text-sm text-muted-foreground">
+              {intl.formatMessage({ id: "dashboard.home.activity.loadMoreError" })}
+            </p>
+          )}
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={isLoadingMore}
+            onClick={() => void loadMore()}
+          >
+            {intl.formatMessage({
+              id: isLoadingMore
+                ? "dashboard.home.activity.loadingMore"
+                : "dashboard.home.activity.viewMore",
+            })}
+          </Button>
+        </div>
       )}
     </div>
   );

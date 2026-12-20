@@ -77,7 +77,12 @@ beforeEach(() => {
     items: [],
     isLoading: false,
     error: null,
+    hasMore: false,
+    isLoadingMore: false,
+    loadMoreError: null,
+    loadMore: vi.fn(),
     refetch: vi.fn(),
+    refresh: vi.fn(),
   });
 });
 
