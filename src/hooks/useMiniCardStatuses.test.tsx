@@ -76,6 +76,7 @@ beforeEach(() => {
   mockUseRecentActivity.mockReturnValue({
     items: [],
     isLoading: false,
+    isRefreshing: false,
     error: null,
     hasMore: false,
     isLoadingMore: false,

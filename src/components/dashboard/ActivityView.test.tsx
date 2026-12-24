@@ -33,6 +33,7 @@ function feed(items: ActivityItem[], over: Partial<ReturnType<typeof useRecentAc
   mockUseRecentActivity.mockReturnValue({
     items,
     isLoading: false,
+    isRefreshing: false,
     error: null,
     hasMore: false,
     isLoadingMore: false,
@@ -118,7 +119,7 @@ describe("ActivityView", () => {
   });
 
   it("counts errors and warnings on the filter tabs, and info only under All", () => {
-    feed(ITEMS);
+    feed(ITEMS, { hasMore: true });
     renderWithProviders(<ActivityView />);
 
     expect(screen.getByRole("tab", { name: "All activity" })).toBeInTheDocument();
@@ -151,7 +152,10 @@ describe("ActivityView", () => {
   it("shows progress and retry, then removes the control at the end", () => {
     feed(ITEMS, { hasMore: true, isLoadingMore: true });
     const { rerender } = renderWithProviders(<ActivityView />);
-    expect(screen.getByRole("button", { name: "Loading more activity…" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Loading more activity…" })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
     expect(screen.getAllByRole("listitem")).toHaveLength(ITEMS.length);
 
     feed(ITEMS, { hasMore: true, loadMoreError: new Error("page failed") });
@@ -163,6 +167,7 @@ describe("ActivityView", () => {
     rerender(<ActivityView />);
     expect(screen.queryByRole("button", { name: "View more" })).not.toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.queryByText("Counts reflect loaded activity.")).not.toBeInTheDocument();
   });
 
   it("narrows the list to the selected severity", async () => {

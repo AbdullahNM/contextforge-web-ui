@@ -286,6 +286,97 @@ describe("useRecentActivity", () => {
     expect(result.current.hasMore).toBe(false);
   });
 
+  it("reconciles the current head window while preserving loaded older rows", async () => {
+    const rows = Array.from({ length: 6 }, (_, index) => ({
+      ...RECENT_ACTIVITY_FIXTURE[0],
+      id: `audit:${6 - index}`,
+    }));
+    const [newest, reclassified, kept, removed, tail, older] = rows;
+    let nextHead = [reclassified, kept, removed];
+    server.use(
+      http.get("*/api/logs/activity", ({ request }) =>
+        HttpResponse.json({
+          items: new URL(request.url).searchParams.has("before_id") ? [tail, older] : nextHead,
+          has_more: !new URL(request.url).searchParams.has("before_id"),
+          visibility_scope: "same",
+        }),
+      ),
+    );
+    const { result } = renderHook(() => useRecentActivity({ limit: 3, pollIntervalMs: 0 }));
+    await waitFor(() => expect(result.current.hasMore).toBe(true));
+    await act(() => result.current.loadMore());
+    expect(result.current.items).toEqual(rows.slice(1));
+
+    nextHead = [newest, kept, tail];
+    await act(() => result.current.refetch());
+    expect(result.current.items).toEqual([newest, kept, tail, older]);
+    expect(result.current.hasMore).toBe(false);
+  });
+
+  it.each([false, true])(
+    "evicts retained history when the head is exhausted (empty: %s)",
+    async (empty) => {
+      const [first, older] = RECENT_ACTIVITY_FIXTURE;
+      let expired = false;
+      server.use(
+        http.get("*/api/logs/activity", ({ request }) => {
+          if (expired) return HttpResponse.json({ items: empty ? [] : [first], has_more: false });
+          if (new URL(request.url).searchParams.has("before_id")) {
+            return HttpResponse.json({ items: [older], has_more: false });
+          }
+          return HttpResponse.json({ items: [first], has_more: true });
+        }),
+      );
+      const { result } = renderHook(() => useRecentActivity({ limit: 1, pollIntervalMs: 0 }));
+      await waitFor(() => expect(result.current.hasMore).toBe(true));
+      await act(() => result.current.loadMore());
+      expect(result.current.items).toEqual([first, older]);
+
+      expired = true;
+      await act(() => result.current.refetch());
+      expect(result.current.items).toEqual(empty ? [] : [first]);
+      expect(result.current.hasMore).toBe(false);
+    },
+  );
+
+  it("does not bring back a hidden row from a page that overlaps a newer head", async () => {
+    const [newest, first, hidden, tail, older] = RECENT_ACTIVITY_FIXTURE;
+    let head = [first];
+    let pageStarted = false;
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    server.use(
+      http.get("*/api/logs/activity", async ({ request }) => {
+        if (new URL(request.url).searchParams.has("before_id")) {
+          pageStarted = true;
+          await gate;
+          return HttpResponse.json({ items: [hidden, tail, older], has_more: false });
+        }
+        return HttpResponse.json({ items: head, has_more: true });
+      }),
+    );
+    const { result } = renderHook(() => useRecentActivity({ pollIntervalMs: 0 }));
+    await waitFor(() => expect(result.current.hasMore).toBe(true));
+    let pending: Promise<void> | undefined;
+    act(() => {
+      pending = result.current.loadMore();
+    });
+    await waitFor(() => expect(pageStarted).toBe(true));
+
+    head = [first, tail];
+    await act(() => result.current.refetch());
+    head = [newest, first];
+    await act(() => result.current.refetch());
+    await act(async () => {
+      release();
+      await pending;
+    });
+    expect(result.current.items).toEqual([newest, first, tail, older]);
+    expect(result.current.hasMore).toBe(false);
+  });
+
   it("reopens View more after exhaustion and fills disjoint poll gaps in order", async () => {
     const rows = Array.from({ length: 12 }, (_, index) => ({
       ...RECENT_ACTIVITY_FIXTURE[0],
@@ -597,8 +688,10 @@ describe("useRecentActivity", () => {
   });
 
   describe.each(["initial load", "explicit refresh"] as const)("first marker after %s", (phase) => {
+    const duringRefresh = phase === "explicit refresh";
+
     it("publishes the newer head when both overlapping heads agree", async () => {
-      const [old, fresh] = RECENT_ACTIVITY_FIXTURE;
+      const [old, fresh, prior] = RECENT_ACTIVITY_FIXTURE;
       const list = vi.spyOn(activityApi, "list");
       onTestFinished(() => {
         list.mockRestore();
@@ -615,7 +708,7 @@ describe("useRecentActivity", () => {
       server.use(
         http.get("*/api/logs/activity", async () => {
           calls += 1;
-          if (calls === 0) return HttpResponse.json({ items: [], visibility_scope: "prior" });
+          if (calls === 0) return HttpResponse.json({ items: [prior], visibility_scope: "S0" });
           if (calls === 1) {
             await olderGate;
             return HttpResponse.json({ items: [old], visibility_scope: "S0" });
@@ -626,13 +719,16 @@ describe("useRecentActivity", () => {
       );
       const { result } = renderHook(() => useRecentActivity({ pollIntervalMs: 0 }));
       let refresh: Promise<void> | undefined;
-      if (phase === "explicit refresh") {
-        await waitFor(() => expect(result.current.isLoading).toBe(false));
+      if (duringRefresh) {
+        await waitFor(() => expect(result.current.items).toEqual([prior]));
         act(() => {
           refresh = result.current.refresh();
         });
       }
       await waitFor(() => expect(calls).toBe(1));
+      expect(result.current.isLoading).toBe(!duringRefresh);
+      expect(result.current.isRefreshing).toBe(duringRefresh);
+      expect(result.current.items).toEqual(duringRefresh ? [prior] : []);
       let newerPoll: Promise<void> | undefined;
       act(() => {
         newerPoll = result.current.refetch();
@@ -649,12 +745,16 @@ describe("useRecentActivity", () => {
         await olderResponse;
         await refresh;
       });
-      expect(result.current.items).toEqual([]);
+      expect(result.current.items).toEqual(duringRefresh ? [prior] : []);
+      expect(result.current.isLoading).toBe(!duringRefresh);
+      expect(result.current.isRefreshing).toBe(duringRefresh);
       await act(async () => {
         releaseNewer();
         await newerPoll;
       });
       expect(result.current.items).toEqual([fresh]);
+      expect(result.current.isLoading).toBe(false);
+      expect(result.current.isRefreshing).toBe(false);
       expect(result.current.hasMore).toBe(true);
       expect(result.current.error).toBeNull();
     });
@@ -667,7 +767,7 @@ describe("useRecentActivity", () => {
     ] as const)(
       "honors overlapping access evidence with %s and status %i",
       async (order, status) => {
-        const [broad, narrow] = RECENT_ACTIVITY_FIXTURE;
+        const [broad, narrow, prior] = RECENT_ACTIVITY_FIXTURE;
         const list = vi.spyOn(activityApi, "list");
         onTestFinished(() => {
           list.mockRestore();
@@ -684,7 +784,8 @@ describe("useRecentActivity", () => {
         server.use(
           http.get("*/api/logs/activity", async () => {
             calls += 1;
-            if (calls === 0) return HttpResponse.json({ items: [], visibility_scope: "prior" });
+            if (calls === 0)
+              return HttpResponse.json({ items: [prior], visibility_scope: "prior" });
             if (calls === 1) {
               await olderGate;
               return status === 403
@@ -705,13 +806,16 @@ describe("useRecentActivity", () => {
 
         const { result } = renderHook(() => useRecentActivity({ pollIntervalMs: 0 }));
         let refresh: Promise<void> | undefined;
-        if (phase === "explicit refresh") {
-          await waitFor(() => expect(result.current.isLoading).toBe(false));
+        if (duringRefresh) {
+          await waitFor(() => expect(result.current.items).toEqual([prior]));
           act(() => {
             refresh = result.current.refresh();
           });
         }
         await waitFor(() => expect(calls).toBe(1));
+        expect(result.current.isLoading).toBe(!duringRefresh);
+        expect(result.current.isRefreshing).toBe(duringRefresh);
+        expect(result.current.items).toEqual(duringRefresh ? [prior] : []);
         let newerPoll: Promise<void> | undefined;
         act(() => {
           newerPoll = result.current.refetch();
@@ -730,16 +834,20 @@ describe("useRecentActivity", () => {
           });
           expect(result.current.items).toEqual([broad]);
           expect(result.current.hasMore).toBe(true);
+          expect(result.current.isLoading).toBe(false);
+          expect(result.current.isRefreshing).toBe(false);
         }
         await act(async () => {
           releaseOlder();
           await olderResponse.catch(() => undefined);
           await refresh;
         });
+        const newerHeadPending = order === "older first" && status === 200;
         await waitFor(() => {
           expect(result.current.items).toEqual([]);
           expect(result.current.hasMore).toBe(false);
-          expect(result.current.isLoading).toBe(order === "older first" && status === 200);
+          expect(result.current.isLoading).toBe(newerHeadPending && !duringRefresh);
+          expect(result.current.isRefreshing).toBe(newerHeadPending && duringRefresh);
         });
 
         if (order === "older first") {
@@ -750,6 +858,7 @@ describe("useRecentActivity", () => {
           expect(result.current.items).toEqual([]);
           expect(result.current.hasMore).toBe(false);
           expect(result.current.isLoading).toBe(false);
+          expect(result.current.isRefreshing).toBe(false);
         }
 
         await act(() => result.current.refetch());
@@ -792,6 +901,60 @@ describe("useRecentActivity", () => {
       release();
       await pending;
     });
+    expect(result.current.items).toEqual([fresh]);
+  });
+
+  it("clears rows retained during refresh if a superseded page returns 403", async () => {
+    const [first, fresh] = RECENT_ACTIVITY_FIXTURE;
+    let heads = 0;
+    let pageStarted = false;
+    let releasePage: () => void = () => {};
+    let releaseHead: () => void = () => {};
+    const pageGate = new Promise<void>((resolve) => {
+      releasePage = resolve;
+    });
+    const headGate = new Promise<void>((resolve) => {
+      releaseHead = resolve;
+    });
+    server.use(
+      http.get("*/api/logs/activity", async ({ request }) => {
+        if (new URL(request.url).searchParams.has("before_id")) {
+          pageStarted = true;
+          await pageGate;
+          return new HttpResponse(null, { status: 403 });
+        }
+        if (++heads === 1) return HttpResponse.json({ items: [first], has_more: true });
+        if (heads === 2) await headGate;
+        return HttpResponse.json({ items: [fresh] });
+      }),
+    );
+    const { result } = renderHook(() => useRecentActivity({ pollIntervalMs: 0 }));
+    await waitFor(() => expect(result.current.hasMore).toBe(true));
+    let page: Promise<void> | undefined;
+    act(() => {
+      page = result.current.loadMore();
+    });
+    await waitFor(() => expect(pageStarted).toBe(true));
+    let refresh: Promise<void> | undefined;
+    act(() => {
+      refresh = result.current.refresh();
+    });
+    await waitFor(() => expect(heads).toBe(2));
+    expect(result.current.isRefreshing).toBe(true);
+    expect(result.current.items).toEqual([first]);
+
+    await act(async () => {
+      releasePage();
+      await page;
+    });
+    expect(result.current.items).toEqual([]);
+    expect(result.current.error).toMatchObject({ status: 403 });
+    await act(async () => {
+      releaseHead();
+      await refresh;
+    });
+    expect(result.current.items).toEqual([]);
+    await act(() => result.current.refetch());
     expect(result.current.items).toEqual([fresh]);
   });
 

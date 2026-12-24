@@ -9,6 +9,7 @@ export const RECENT_ACTIVITY_POLL_INTERVAL_MS = 30_000;
 interface FeedView {
   items: ActivityItem[];
   isLoading: boolean;
+  isRefreshing: boolean;
   error: Error | null;
   hasMore: boolean;
   isLoadingMore: boolean;
@@ -46,10 +47,11 @@ interface FeedRun {
   refreshGeneration: number;
   headRequest: number;
   invalidatedHeadThrough: number;
-  pageRequest: symbol | null;
+  pageRequest: { checkedThrough?: Cursor } | null;
   ranges: ActivityRange[];
   keepHistory: boolean;
   visibility?: { scope: string | undefined };
+  retainedVisibility?: { scope: string | undefined };
   pendingVisibility?: { scope: string | undefined; through: number };
   view: FeedView;
 }
@@ -57,6 +59,7 @@ interface FeedRun {
 const EMPTY_FEED: FeedView = {
   items: [],
   isLoading: false,
+  isRefreshing: false,
   error: null,
   hasMore: false,
   isLoadingMore: false,
@@ -133,6 +136,7 @@ export function useRecentActivity(options: UseRecentActivityOptions = {}): UseRe
       // In-flight heads can report errors. Only a fresh head can restore rows.
       run.invalidatedHeadThrough = run.headRequest;
       run.pendingVisibility = undefined;
+      run.retainedVisibility = undefined;
       discardHistory(run);
       publish(run, { ...EMPTY_FEED, error });
     },
@@ -169,8 +173,11 @@ export function useRecentActivity(options: UseRecentActivityOptions = {}): UseRe
         run,
         page
           ? { ...run.view, isLoadingMore: false, loadMoreError: error }
-          : { ...run.view, isLoading: false, error },
+          : run.view.isRefreshing
+            ? { ...EMPTY_FEED, error }
+            : { ...run.view, isLoading: false, error },
       );
+      if (!page) run.retainedVisibility = undefined;
     },
     [invalidateCachedHistory, publish],
   );
@@ -185,9 +192,14 @@ export function useRecentActivity(options: UseRecentActivityOptions = {}): UseRe
     const isCurrentGeneration = () => !signal.aborted && generation === run.refreshGeneration;
     try {
       const response = await list(signal);
-      if (!isCurrentGeneration()) return;
-
       const marker = response.visibility_scope;
+      if (!isCurrentGeneration()) {
+        if (!signal.aborted && run.retainedVisibility && marker !== run.retainedVisibility.scope) {
+          invalidateCachedHistory(run);
+        }
+        return;
+      }
+
       if (!run.visibility && request > run.invalidatedHeadThrough) {
         // The first stale head can establish evidence for overlapping heads without publishing.
         const pending = run.pendingVisibility;
@@ -196,6 +208,10 @@ export function useRecentActivity(options: UseRecentActivityOptions = {}): UseRe
           return;
         }
         if (request !== run.headRequest) {
+          if (run.retainedVisibility && marker !== run.retainedVisibility.scope) {
+            run.retainedVisibility = undefined;
+            publish(run, { ...EMPTY_FEED, isRefreshing: true });
+          }
           run.pendingVisibility = { scope: marker, through: run.headRequest };
           return;
         }
@@ -209,24 +225,47 @@ export function useRecentActivity(options: UseRecentActivityOptions = {}): UseRe
       if (scopeChanged) discardHistory(run);
       run.visibility = { scope: marker };
       run.pendingVisibility = undefined;
+      run.retainedVisibility = undefined;
       const first = response.items[0];
       const last = response.items[response.items.length - 1];
-      if (!run.keepHistory) run.ranges = [];
+      const oldest = response.has_more === true && last ? last : null;
+      if (!oldest) discardHistory(run);
+      else if (!run.keepHistory) run.ranges = [];
+      const page = run.pageRequest;
+      if (
+        page &&
+        oldest &&
+        (!page.checkedThrough || compareNewestFirst(oldest, page.checkedThrough) > 0)
+      ) {
+        page.checkedThrough = oldest;
+      }
       if (first) {
         run.ranges = mergeRanges(run.ranges, {
           newest: first,
-          oldest: response.has_more === true ? last : null,
+          oldest,
         });
       }
+      // The head covers everything through its last cursor, or the entire feed
+      // when exhausted. Cached rows below a partial head can still be valid.
+      const history =
+        run.keepHistory && oldest
+          ? run.view.items.filter((item) => compareNewestFirst(item, oldest) > 0)
+          : [];
       publish(run, {
-        ...(scopeChanged ? EMPTY_FEED : run.view),
-        items: mergeItems(response.items, run.keepHistory ? run.view.items : []),
+        ...(scopeChanged || !oldest ? EMPTY_FEED : run.view),
+        items: mergeItems(response.items, history),
         hasMore: !!run.ranges[0]?.oldest,
         isLoading: false,
+        isRefreshing: false,
         error: null,
       });
     } catch (error) {
-      if (!isCurrentGeneration()) return;
+      if (!isCurrentGeneration()) {
+        if (!signal.aborted && run.retainedVisibility && isAccessDenied(error)) {
+          handleFailure(run, error, false);
+        }
+        return;
+      }
       if (request === run.headRequest) handleFailure(run, error, false);
       else if (isAccessDenied(error)) invalidateCachedHistory(run);
     }
@@ -234,13 +273,19 @@ export function useRecentActivity(options: UseRecentActivityOptions = {}): UseRe
 
   const refresh = useCallback(async () => {
     const run = active.current;
-    if (!enabled || run?.scope !== scope) return;
+    if (!enabled || run?.scope !== scope || run.view.isRefreshing) return;
 
     run.refreshGeneration += 1;
     discardHistory(run);
+    run.retainedVisibility = run.visibility;
     run.visibility = undefined;
     run.pendingVisibility = undefined;
-    publish(run, LOADING_FEED);
+    publish(run, {
+      ...run.view,
+      isRefreshing: true,
+      isLoadingMore: false,
+      loadMoreError: null,
+    });
     await refetch();
   }, [enabled, scope, publish, refetch]);
 
@@ -250,7 +295,7 @@ export function useRecentActivity(options: UseRecentActivityOptions = {}): UseRe
     const cursor = run.ranges[0]?.oldest;
     if (!cursor) return;
 
-    const request = Symbol();
+    const request: NonNullable<FeedRun["pageRequest"]> = {};
     const generation = run.refreshGeneration;
     const { signal } = run.controller;
     const isCurrentGeneration = () => !signal.aborted && generation === run.refreshGeneration;
@@ -260,7 +305,16 @@ export function useRecentActivity(options: UseRecentActivityOptions = {}): UseRe
 
     try {
       const response = await list(signal, cursor);
-      if (!isCurrentGeneration()) return;
+      if (!isCurrentGeneration()) {
+        if (
+          !signal.aborted &&
+          run.retainedVisibility &&
+          response.visibility_scope !== run.retainedVisibility.scope
+        ) {
+          invalidateCachedHistory(run);
+        }
+        return;
+      }
       if (response.visibility_scope !== run.visibility?.scope) {
         const currentPage = request === run.pageRequest;
         invalidateCachedHistory(run);
@@ -277,14 +331,26 @@ export function useRecentActivity(options: UseRecentActivityOptions = {}): UseRe
         oldest: response.has_more === true && last ? last : null,
       });
       run.pageRequest = null;
+      const checkedThrough = request.checkedThrough;
       publish(run, {
         ...run.view,
-        items: mergeItems(older, run.view.items),
+        // A pending page cannot overwrite windows checked by subsequent polls.
+        items: mergeItems(
+          checkedThrough
+            ? older.filter((item) => compareNewestFirst(item, checkedThrough) > 0)
+            : older,
+          run.view.items,
+        ),
         hasMore: !!run.ranges[0]?.oldest,
         isLoadingMore: false,
       });
     } catch (error) {
-      if (!isCurrentGeneration()) return;
+      if (!isCurrentGeneration()) {
+        if (!signal.aborted && run.retainedVisibility && isAccessDenied(error)) {
+          handleFailure(run, error, true);
+        }
+        return;
+      }
       if (request !== run.pageRequest) {
         if (isAccessDenied(error)) invalidateCachedHistory(run);
         return;
